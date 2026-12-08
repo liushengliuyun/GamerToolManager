@@ -16,3 +16,6 @@ tools/
 
 # 上传令牌（绝不提交；参考 Secrets.cs.example；误提交会被 GitHub 秘密扫描自动吊销）
 Secrets.cs
+
+# 发布用示例清单包（体积大，只上传到 Release）
+*.gtm
