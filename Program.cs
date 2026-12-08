@@ -13,6 +13,30 @@ internal static class Program
             return SelfTest.Run();
         }
 
+        // 发布用：--mkpack <输出.gtm> [appid,appid,...] —— 打包当前 GamerTool 目录下的清单文件夹
+        // （给了 appid 列表时只打包这些；否则全量）
+        if (args.Length > 1 && args[0].Equals("--mkpack", StringComparison.OrdinalIgnoreCase))
+        {
+            var store = new Store();
+            store.Load();
+            var only = args.Length > 2 && !string.IsNullOrWhiteSpace(args[2])
+                ? new HashSet<long>(args[2].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                                        .Select(s => long.TryParse(s, out var v) ? v : -1))
+                : null;
+            var e = store.Scan();
+            var srcs = new List<ManifestPack.ExportSource>();
+            foreach (var g in e.GroupBy(x => x.AppId).Select(g => g.First()).OrderBy(x => x.AppId))
+            {
+                if (only != null && !only.Contains(g.AppId)) continue;
+                string dir = g.Folder;
+                if (g.FolderExists && !string.IsNullOrEmpty(dir))
+                    srcs.Add(new ManifestPack.ExportSource { AppId = g.AppId, Name = g.DisplayName, Dir = dir });
+            }
+            var r = ManifestPack.Export(srcs, args[1], m => Console.WriteLine(m), CancellationToken.None);
+            Console.WriteLine($"MKPACK OK games={r.Games} files={r.Files} bytes={r.Bytes} skipped={r.SkippedEmpty}");
+            return r.Games > 0 ? 0 : 1;
+        }
+
         // 原生拉取实测：--pulltest <appid>，产物放临时目录，stdout 输出
         if (args.Length > 1 && args[0].Equals("--pulltest", StringComparison.OrdinalIgnoreCase))
         {
