@@ -28,7 +28,7 @@ Name: "desktopicon"; Description: "创建桌面快捷方式(&D)"; GroupDescripti
 
 [Files]
 Source: "publish-sc\GamerToolManager.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "tools\st-setup-1.8.30.exe"; DestDir: "{app}\bundled"; Flags: ignoreversion
+Source: "tools\st-setup-1.9.exe"; DestDir: "{app}\bundled"; Flags: ignoreversion
 Source: "使用教程.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 

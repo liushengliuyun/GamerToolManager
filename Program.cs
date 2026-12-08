@@ -191,6 +191,40 @@ internal static class Program
                     foreach (Control k in c.Controls) Dump3(k, depth + 1);
                 }
                 Dump3(m, 0);
+
+                // ---- 排序 / 筛选 / 搜索 行为验证（不依赖鼠标点击表头）----
+                Console.WriteLine("== 拉取时间排序 ==");
+                m.CycleSort("cPull");
+                foreach (var r in m.GridPreview(5)) Console.WriteLine("  desc " + r);
+                m.CycleSort("cPull");
+                foreach (var r in m.GridPreview(3)) Console.WriteLine("  asc  " + r);
+                m.CycleSort("cPull"); // 回到默认
+
+                Console.WriteLine("== 筛选 ==");
+                m.SetFilterForTest("", false, false, true, false);
+                Console.WriteLine("  已注册 rows=" + m.RowCount + "  首行=" + m.FirstRowText);
+                m.SetFilterForTest("", false, false, false, true);
+                Console.WriteLine("  未注册 rows=" + m.RowCount + "  首行=" + m.FirstRowText);
+                m.SetFilterForTest("", false, false, true, true); // 互斥：后一层重置前一层
+                Console.WriteLine("  互斥检查（未注册覆盖已注册）rows=" + m.RowCount);
+                m.SetFilterForTest("Silksong", false, false, false, false);
+                Console.WriteLine("  搜索 Silksong rows=" + m.RowCount + "  " + string.Join(",", m.RowAppIds()));
+                m.SetFilterForTest("", false, false, false, false);
+
+                // 已拥有/未拥有（注入模拟授权：240、440 本人购买；570 仅家庭共享借入；730 已注册但未拥有）
+                m.SetOwnedForTest(
+                    new HashSet<long> { 240, 440, 570, 730 },
+                    new HashSet<long> { 240, 440 });
+                m.SetFilterForTest("", true, false, false, false);
+                Console.WriteLine("  已拥有(本人) rows=" + m.RowCount + "  " + string.Join(",", m.RowAppIds()));
+                m.SetFilterForTest("", false, true, false, false);
+                Console.WriteLine("  未拥有 rows=" + m.RowCount + "  含570=" + m.RowAppIds().Contains(570));
+                m.SetFilterForTest("", false, true, false, true);
+                Console.WriteLine("  未拥有+未注册 rows=" + m.RowCount + "  含570=" + m.RowAppIds().Contains(570) +
+                                  "  含240(正版,应false)=" + m.RowAppIds().Contains(240));
+                m.SetOwnedForTest(null, null);
+                m.SetFilterForTest("", false, false, false, false);
+
                 m.Close();
             };
             Application.Run(m);

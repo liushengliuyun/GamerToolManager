@@ -7,10 +7,14 @@ public class MainForm : Form
     private readonly Store store = new();
     private List<GameEntry> entries = new();
     private HashSet<long> ownedApps;   // 已拥有 ∪ 家庭共享（已安装）：异步加载，完成前状态列维持原显示
+    private HashSet<long> purchasedApps; // 其中真正属于本人账号的正版授权（不含家庭共享借入）
     private bool building;
     private bool fetchingNames;
     private bool busyPack; // 导入清单包进行中（防止重复触发）
     private int regSort; // 0=默认(已部署优先) 1=注册时间最新在上 2=最旧在上（启动时从设置恢复）
+    private int pullSort; // 0=未按拉取时间排序 1=最新在上 2=最旧在上（与 regSort 互斥）
+    private bool fOwned, fNotOwned, fDeployed, fNotDeployed; // 筛选状态：已拥有/未拥有、已注册/未注册
+    private string stOutdated = "";   // SteamTools 版本过低的常驻状态栏提示（非空才显示）
 
     // 控件
     private DataGridView grid = new();
@@ -27,6 +31,7 @@ public class MainForm : Form
     private readonly Label lblBig = new();
     private readonly Label lblInfo = new();
     private readonly Label lblHint = new();
+    private Action repaintFilters = () => { }; // 筛选按钮重绘（BuildUi 里赋值；授权数据晚到时也要重绘）
     private Button btnOpenFolder, btnDeploy, btnRestore, btnLocate, btnDelLua, btnDelFolder, btnRename, btnFetch, btnRePull, btnUploadCollect, btnReExtract, btnExportPack;
 
     public MainForm()
@@ -93,6 +98,18 @@ public class MainForm : Form
                         "安装 SteamTools", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
                 {
                     RunSteamToolsInstaller();
+                }
+            }
+            // 已装但版本低于 1.9 → 启动时提示升级（不阻塞使用，只在日志和状态栏提示）
+            else if (Store.SteamToolsInstalled)
+            {
+                var stv = Store.SteamToolsVersion();
+                if (stv == null || stv < Store.SteamToolsMinVersion)
+                {
+                    WarnSteamToolsOutdated(stv, interactive: false);
+                    stOutdated = "      ⚠ SteamTools " + (stv == null ? "版本未知" : stv.ToString(3)) +
+                                 " 偏低，建议升级到 " + Store.SteamToolsMinVersion.ToString(3) + "+（点【SteamTools】）";
+                    UpdateStatus();
                 }
             }
         };
@@ -216,36 +233,45 @@ public class MainForm : Form
             menu.Show((Control)s, new Point(0, ((Control)s).Height));
         };
 
-        var search = new Label { Text = "搜索:", AutoSize = true, ForeColor = Theme.Sub, Margin = new Padding(0, 8, 8, 0) };
         txtSearch.BackColor = Theme.Input; txtSearch.ForeColor = Theme.Text;
         txtSearch.BorderStyle = BorderStyle.FixedSingle;
-        txtSearch.Width = 190;
-        txtSearch.Margin = new Padding(0, 5, 0, 0);
         rightFlow.Controls.Add(moreBtn);
-        rightFlow.Controls.Add(search);
-        rightFlow.Controls.Add(txtSearch);
-        txtSearch.TextChanged += (_, _) => RebuildGrid();
 
         top.Controls.Add(rightFlow);
         top.Controls.Add(leftFlow);
         top.Controls.Add(title);
 
-        // ---------- 拉取栏（流式布局，输入框固定宽度，任何缩放下按钮都完整可见） ----------
-        var pullBar = new Panel { Dock = DockStyle.Top, Height = 64, BackColor = Theme.Panel };
+        // ---------- 拉取栏 / 搜索行 / 筛选行 ----------
+        // 三行统一列线：标签列固定宽度（按最长的「拉取新游戏:」测算），
+        // 于是每行的输入框左边缘对齐、按钮左边缘对齐（搜索框与拉取框同宽）。
+        const int rowH = 44;
+        var lblPull = new Label { Text = "拉取新游戏:", ForeColor = Theme.Sub };
+        var lblSearch = new Label { Text = "搜索:", ForeColor = Theme.Sub };
+        var lblFilter = new Label { Text = "筛选:", ForeColor = Theme.Sub };
+        int lblW = new[] { lblPull.Text, lblSearch.Text, lblFilter.Text }
+            .Max(t => TextRenderer.MeasureText(t, Font).Width) + Padding.Horizontal + 6;
+        foreach (var l in new[] { lblPull, lblSearch, lblFilter })
+        {
+            l.AutoSize = false;
+            l.Width = lblW;
+            l.TextAlign = ContentAlignment.MiddleLeft;
+            l.Margin = new Padding(0, 6, 10, 0);
+        }
+
+        var pullBar = new Panel { Dock = DockStyle.Top, Height = rowH, BackColor = Theme.Panel };
         var pullFlow = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false,
-            Padding = new Padding(14, 15, 0, 0),
+            Padding = new Padding(14, 6, 0, 0),
         };
-        var lblPull = new Label { Text = "拉取新游戏:", AutoSize = true, ForeColor = Theme.Sub, Margin = new Padding(0, 8, 10, 0) };
         txtPull.Font = new Font("Microsoft YaHei UI", 10.5f);
         txtPull.BackColor = Theme.Input; txtPull.ForeColor = Theme.Text; txtPull.BorderStyle = BorderStyle.FixedSingle;
-        txtPull.Width = 560; // 加长一些（用户偏好）
+        txtPull.Width = 480;
         txtPull.Margin = new Padding(0, 0, 10, 0);
         txtPull.PlaceholderText = "AppID / 游戏名 / 粘贴或拖入 Steam 链接";
-        btnPullGo = new Button { Text = "开始拉取", AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(0, 32), Padding = new Padding(10, 0, 10, 0), Margin = new Padding(0, 0, 0, 0) };
+        btnPullGo = new Button { Text = "开始拉取", AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(0, 32), Padding = new Padding(10, 0, 10, 0), Margin = new Padding(0, 0, 10, 0) };
         UiHelper.Style(btnPullGo, true);
         btnPullGo.Click += async (_, _) => await PullFromMainAsync();
         txtPull.KeyDown += async (_, e) =>
@@ -270,6 +296,100 @@ public class MainForm : Form
         pullFlow.Controls.Add(btnPullGo);
         pullFlow.Controls.Add(btnImportGo);
         pullBar.Controls.Add(pullFlow);
+
+        // ---------- 搜索行（与拉取行同一列线：输入框同宽 → 按钮左右对齐） ----------
+        var searchBar = new Panel { Dock = DockStyle.Top, Height = rowH, BackColor = Theme.Panel };
+        var searchFlow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Padding = new Padding(14, 6, 0, 0),
+        };
+        txtSearch.Font = txtPull.Font; // 与拉取框同字号，高度与基线一致
+        txtSearch.BackColor = Theme.Input; txtSearch.ForeColor = Theme.Text;
+        txtSearch.BorderStyle = BorderStyle.FixedSingle;
+        txtSearch.Width = txtPull.Width;
+        txtSearch.Margin = new Padding(0, 0, 10, 0);
+        txtSearch.PlaceholderText = "游戏名 / AppID";
+        var btnSearchGo = new Button { Text = "搜索", AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(0, 32), Padding = new Padding(14, 0, 14, 0), Margin = new Padding(0, 0, 0, 0) };
+        UiHelper.Style(btnSearchGo, true);
+        // 显式触发：点【搜索】或回车才过滤（避免边打字边整表重建）
+        void ApplySearch() => RebuildGrid();
+        btnSearchGo.Click += (_, _) => ApplySearch();
+        txtSearch.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; ApplySearch(); }
+            else if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; txtSearch.Text = ""; ApplySearch(); }
+        };
+        searchFlow.Controls.Add(lblSearch);
+        searchFlow.Controls.Add(txtSearch);
+        searchFlow.Controls.Add(btnSearchGo);
+        searchBar.Controls.Add(searchFlow);
+
+        // ---------- 筛选行（单独一行，按钮与上面两行的输入框左边缘对齐） ----------
+        var filterBar = new Panel { Dock = DockStyle.Top, Height = rowH, BackColor = Theme.Panel };
+        var filterFlow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            Padding = new Padding(14, 6, 0, 0),
+        };
+        filterFlow.Controls.Add(lblFilter);
+
+        // 两颗状态灯按钮：按「当前是否命中」重绘（未选=暗色，选中=对应主题色）
+        var toggles = new List<(Button btn, Func<bool> get, Color on)>();
+        void RepaintFilters()
+        {
+            foreach (var (b, get, on) in toggles)
+            {
+                bool live = get();
+                b.BackColor = live ? on : Theme.Input;
+                b.ForeColor = live ? Color.White : Theme.Sub;
+                b.FlatAppearance.BorderColor = live ? on : Theme.Border;
+            }
+        }
+        Button FilterToggle(string text, Func<bool> get, Action<bool> set, Color onColor)
+        {
+            var b = new Button
+            {
+                Text = text,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(0, 30),
+                Padding = new Padding(10, 0, 10, 0),
+                Margin = new Padding(0, 0, 8, 0),
+                FlatStyle = FlatStyle.Flat,
+            };
+            b.FlatAppearance.BorderSize = 1;
+            b.FlatAppearance.MouseOverBackColor = Theme.Hover;
+            b.FlatAppearance.MouseDownBackColor = Theme.Active;
+            b.Cursor = Cursors.Hand;
+            b.Click += (_, _) => { set(!get()); RepaintFilters(); RebuildGrid(); };
+            toggles.Add((b, get, onColor));
+            filterFlow.Controls.Add(b);
+            return b;
+        }
+        // 每对互斥（都未选 = 不按这一维筛选）
+        FilterToggle("已拥有", () => fOwned, v => { fOwned = v; if (v) fNotOwned = false; }, Theme.Accent);
+        FilterToggle("未拥有", () => fNotOwned, v => { fNotOwned = v; if (v) fOwned = false; }, Theme.Yellow);
+        filterFlow.Controls.Add(new Panel { Width = 1, Height = 22, BackColor = Theme.Border, Margin = new Padding(6, 5, 14, 0) });
+        FilterToggle("已注册", () => fDeployed, v => { fDeployed = v; if (v) fNotDeployed = false; }, Theme.Green);
+        FilterToggle("未注册", () => fNotDeployed, v => { fNotDeployed = v; if (v) fDeployed = false; }, Theme.Red);
+        var btnFilterReset = new Button { Text = "清除筛选", AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(0, 30), Padding = new Padding(10, 0, 10, 0), Margin = new Padding(21, 0, 0, 0) };
+        UiHelper.Style(btnFilterReset);
+        btnFilterReset.Click += (_, _) =>
+        {
+            fOwned = fNotOwned = fDeployed = fNotDeployed = false;
+            RepaintFilters();
+            txtSearch.Text = "";
+            RebuildGrid();
+        };
+        filterFlow.Controls.Add(btnFilterReset);
+        repaintFilters = RepaintFilters;
+        RepaintFilters();
+        filterBar.Controls.Add(filterFlow);
 
         // ---------- 主区 ----------
         scTop = new SplitContainer
@@ -319,24 +439,17 @@ public class MainForm : Form
         grid.Columns.Add("cId", "AppID");
         grid.Columns.Add("cState", "Steam 注册");
         grid.Columns.Add("cReg", "注册时间");
+        grid.Columns.Add("cPull", "拉取时间");
         grid.Columns.Add("cFolder", "本地文件夹");
         grid.Columns.Add("cMani", "清单");
-        grid.Columns[0].FillWeight = 200;
-        grid.Columns[1].FillWeight = 75;
-        grid.Columns[2].FillWeight = 88;
-        grid.Columns[3].FillWeight = 100;
-        grid.Columns[4].FillWeight = 80;
-        grid.Columns[5].FillWeight = 50;
-        grid.ColumnHeaderMouseClick += (_, e) =>
-        {
-            if (grid.Columns[e.ColumnIndex].Name == "cReg")
-            {
-                regSort = (regSort + 1) % 3; // 默认 → 最新在上 → 最旧在上
-                store.S.RegSort = regSort;
-                store.SaveSettings();
-                RefreshAll();
-            }
-        };
+        grid.Columns[0].FillWeight = 190;
+        grid.Columns[1].FillWeight = 70;
+        grid.Columns[2].FillWeight = 82;
+        grid.Columns[3].FillWeight = 95;
+        grid.Columns[4].FillWeight = 95;
+        grid.Columns[5].FillWeight = 72;
+        grid.Columns[6].FillWeight = 45;
+        grid.ColumnHeaderMouseClick += (_, e) => CycleSort(grid.Columns[e.ColumnIndex].Name);
         grid.SelectionChanged += (_, _) => { if (!building) UpdateDetails(); };
 
         // 「已拥有+已部署」并存时同格双色自绘（单格原生只支持一色）
@@ -361,7 +474,7 @@ public class MainForm : Form
             if (grid.Rows[e.RowIndex].Tag is not GameEntry g) return;
             try
             {
-                if (e.ColumnIndex == 1) // AppID 列 → 复制 AppID
+                if (grid.Columns[e.ColumnIndex].Name == "cId") // AppID 列 → 复制 AppID
                 {
                     Clipboard.SetText(g.AppId.ToString());
                     Log("✓ 已复制 AppID: " + g.AppId, LogKind.Ok);
@@ -485,6 +598,8 @@ public class MainForm : Form
 
         Controls.Add(scMain);
         Controls.Add(status);
+        Controls.Add(filterBar);
+        Controls.Add(searchBar);
         Controls.Add(pullBar);
         Controls.Add(top);
 
@@ -565,7 +680,10 @@ public class MainForm : Form
         long sel = Selected()?.AppId ?? -1;
         entries = store.Scan();
         foreach (var e in entries)
+        {
             e.Owned = ownedApps != null && ownedApps.Contains(e.AppId);
+            e.Purchased = ownedApps == null ? null : purchasedApps != null && purchasedApps.Contains(e.AppId);
+        }
         RebuildGrid();
         if (keepSelection && sel >= 0)
         {
@@ -574,6 +692,54 @@ public class MainForm : Form
         }
         UpdateStatus();
         UpdateDetails();
+    }
+
+    /// <summary>表头点击 → 该列排序循环切换（注册/拉取时间互斥，避免双箭头误导）。</summary>
+    internal void CycleSort(string columnName)
+    {
+        if (columnName == "cReg")
+        {
+            regSort = (regSort + 1) % 3; // 默认 → 最新在上 → 最旧在上
+            pullSort = 0;
+        }
+        else if (columnName == "cPull")
+        {
+            pullSort = (pullSort + 1) % 3;
+            regSort = 0;
+        }
+        else return;
+        store.S.RegSort = regSort;
+        store.SaveSettings();
+        RefreshAll();
+    }
+
+    /// <summary>测试/自检用：当前表格行（按显示顺序）的 AppID 列表。</summary>
+    internal List<long> RowAppIds() =>
+        grid.Rows.Cast<DataGridViewRow>().Select(r => ((GameEntry)r.Tag).AppId).ToList();
+
+    internal int RowCount => grid.Rows.Count;
+    internal string FirstRowText => grid.Rows.Count == 0 ? "(空)" :
+        string.Join(" | ", grid.Rows[0].Cells.Cast<DataGridViewCell>().Select(c => c.Value?.ToString()));
+    internal List<string> GridPreview(int n) =>
+        grid.Rows.Cast<DataGridViewRow>().Take(n)
+            .Select(r => r.Cells[1].Value + " " + r.Cells[4].Value)
+            .ToList();
+
+    /// <summary>测试/自检用：设置筛选与搜索并重建表格（不依赖鼠标）。</summary>
+    internal void SetFilterForTest(string search, bool owned, bool notOwned, bool deployed, bool notDeployed)
+    {
+        txtSearch.Text = search ?? "";
+        fOwned = owned; fNotOwned = notOwned; fDeployed = deployed; fNotDeployed = notDeployed;
+        repaintFilters();
+        RebuildGrid();
+    }
+
+    /// <summary>测试/自检用：注入「已拥有 / 本人购买」集合（真实数据要靠 Steam 登录）。</summary>
+    internal void SetOwnedForTest(HashSet<long> owned, HashSet<long> purchased)
+    {
+        ownedApps = owned;
+        purchasedApps = purchased;
+        RefreshAll();
     }
 
     private void RebuildGrid()
@@ -587,14 +753,27 @@ public class MainForm : Form
                    (e.CustomName ?? "").Contains(q, StringComparison.OrdinalIgnoreCase) ||
                    (e.FetchedName ?? "").Contains(q, StringComparison.OrdinalIgnoreCase);
         });
-        var view = regSort switch
+        // 筛选：两维各自互斥（已拥有/未拥有、已注册/未注册），两维之间取交集
+        // 「已拥有」按本人购买/入库的正版授权判定（家庭共享借入的不算），「未拥有」是所有非正版条目
+        var filtered = baseQ.Where(e =>
+            (!fOwned || e.Purchased == true) &&
+            (!fNotOwned || e.Purchased != true) &&
+            (!fDeployed || e.Deployed) &&
+            (!fNotDeployed || !e.Deployed));
+        var view = pullSort switch
         {
-            1 => baseQ.OrderByDescending(e => e.RegTime ?? DateTime.MinValue).ToList(),
-            2 => baseQ.OrderBy(e => e.RegTime ?? DateTime.MaxValue).ToList(),
-            _ => baseQ.OrderByDescending(e => e.Deployed).ThenBy(e => e.AppId).ToList(),
+            1 => filtered.OrderByDescending(e => e.PullTime ?? DateTime.MinValue).ToList(),
+            2 => filtered.OrderBy(e => e.PullTime ?? DateTime.MaxValue).ToList(),
+            _ => regSort switch
+            {
+                1 => filtered.OrderByDescending(e => e.RegTime ?? DateTime.MinValue).ToList(),
+                2 => filtered.OrderBy(e => e.RegTime ?? DateTime.MaxValue).ToList(),
+                _ => filtered.OrderByDescending(e => e.Deployed).ThenBy(e => e.AppId).ToList(),
+            },
         };
 
         grid.Columns["cReg"].HeaderText = "注册时间" + (regSort == 1 ? " ↓" : regSort == 2 ? " ↑" : "");
+        grid.Columns["cPull"].HeaderText = "拉取时间" + (pullSort == 1 ? " ↓" : pullSort == 2 ? " ↑" : "");
 
         grid.Rows.Clear();
         foreach (var e in view)
@@ -604,15 +783,19 @@ public class MainForm : Form
                 e.AppId.ToString(),
                 e.Owned && e.Deployed ? "✓ 已拥有 ● 已部署" : e.Owned ? "✓ 已拥有" : e.Deployed ? "● 已部署" : "○ 未注册",
                 e.RegTime.HasValue ? e.RegTime.Value.ToString("MM-dd HH:mm") : "—",
+                e.PullTime.HasValue ? e.PullTime.Value.ToString("MM-dd HH:mm") : "—",
                 e.FolderExists ? (e.Empty ? "空" : "✓") : "—",
                 e.LocalManifests.Count.ToString());
             grid.Rows[i].Tag = e;
-            grid.Rows[i].Cells[2].Style.ForeColor = e.Owned ? Theme.Accent : (e.Deployed ? Theme.Green : Theme.Sub);            grid.Rows[i].Cells[3].Style.ForeColor = e.RegTime.HasValue ? Theme.Text : Theme.Sub;
-            grid.Rows[i].Cells[4].Style.ForeColor = !e.FolderExists ? Theme.Sub : (e.Empty ? Theme.Red : Theme.Text);
-            grid.Rows[i].Cells[4].Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            grid.Rows[i].Cells[2].Style.ForeColor = e.Owned ? Theme.Accent : (e.Deployed ? Theme.Green : Theme.Sub);
+            grid.Rows[i].Cells[3].Style.ForeColor = e.RegTime.HasValue ? Theme.Text : Theme.Sub;
+            grid.Rows[i].Cells[4].Style.ForeColor = e.PullTime.HasValue ? Theme.Text : Theme.Sub;
+            grid.Rows[i].Cells[5].Style.ForeColor = !e.FolderExists ? Theme.Sub : (e.Empty ? Theme.Red : Theme.Text);
             grid.Rows[i].Cells[5].Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
+            grid.Rows[i].Cells[6].Style.Alignment = DataGridViewContentAlignment.MiddleCenter;
         }
         building = false;
+        // 筛选后可能为空：不再强行选第一行，让详情区显示「未选择」
         if (grid.Rows.Count > 0) grid.Rows[0].Selected = true;
         UpdateStatus();
         UpdateDetails();
@@ -621,7 +804,10 @@ public class MainForm : Form
     private void UpdateStatus()
     {
         int deployed = entries.Count(e => e.Deployed);
-        lblStatus.Text = $"  游戏 {entries.Count} 个 · Steam 已部署 {deployed} 个      " +
+        string ownedTxt = ownedApps == null ? "已拥有 —（授权未加载）" : $"已拥有 {entries.Count(e => e.Owned)} 个";
+        string shown = grid.Rows.Count == entries.Count ? "" : $"（显示 {grid.Rows.Count} 个）";
+        string warn = (fOwned || fNotOwned) && ownedApps == null ? "      ⚠ 已拥有筛选需要 Steam 授权数据（登录过 Steam 才会加载）" : "";
+        lblStatus.Text = $"  游戏 {entries.Count} 个{shown} · Steam 已部署 {deployed} 个 · {ownedTxt}{warn}{stOutdated}      " +
                           $"GamerTool: {store.S.GamerToolDir}      Steam: {(store.SteamDirEff == "" ? "未检测到" : store.SteamDirEff)}";
     }
 
@@ -653,12 +839,17 @@ public class MainForm : Form
         lblBig.Text = e.DisplayName;
         int dcFiles = store.DepotCacheFiles(e).Count;
         var dbIds = store.RegisteredDbIds(e);
+        string ownLine = e.Purchased == true ? "✓ 已拥有（本人购买/入库）"
+            : e.Owned ? "✓ 已拥有（家庭共享借入）"
+            : e.Purchased == null ? "… 授权数据未加载"
+            : e.Deployed ? "● 已注册解锁" : "○ 未拥有 · 未注册";
         lblInfo.Text =
             "AppID:   " + e.AppId + "\n" +
             "本地:     " + (e.FolderExists ? e.Folder : "（清单文件夹不存在）") + "\n" +
             "Lua:      " + (e.SourceLuaExists ? "✓ 已生成" : "— 未生成") + "\n" +
-            "Steam:  " + (e.Owned ? "✓ 已拥有（本人或家庭库）" : e.Deployed ? "● 已注册解锁" : "○ 未注册") + "\n" +
+            "Steam:  " + ownLine + "\n" +
             "清单:     本地 " + e.LocalManifests.Count + " 个 · depotcache 占用 " + dcFiles + " 个\n" +
+            "拉取:     " + (e.PullTime.HasValue ? e.PullTime.Value.ToString("yyyy-MM-dd HH:mm") : "—") + "\n" +
             "登记库:  appids.db 命中 " + dbIds.Count + " 行";
 
         lblHint.Text = "";
@@ -675,11 +866,38 @@ public class MainForm : Form
     {
         if (Store.SteamToolsInstalled)
         {
-            Log("✓ SteamTools 已安装: " + Store.SteamToolsExe, LogKind.Ok);
-            OpenExplorer(Path.GetDirectoryName(Store.SteamToolsExe));
+            var v = Store.SteamToolsVersion();
+            Log("✓ SteamTools 已安装: " + Store.SteamToolsExe + (v == null ? "" : "（版本 " + v.ToString(3) + "）"), LogKind.Ok);
+            if (v == null || v < Store.SteamToolsMinVersion)
+                WarnSteamToolsOutdated(v, interactive: true);
+            else
+                OpenExplorer(Path.GetDirectoryName(Store.SteamToolsExe));
             return;
         }
         TryInstallSteamTools();
+    }
+
+    /// <summary>SteamTools 版本过低提醒（启动时只写日志，用户点【SteamTools】时弹窗并可一键升级）。</summary>
+    private void WarnSteamToolsOutdated(Version v, bool interactive)
+    {
+        string have = v == null ? "无法读取版本" : v.ToString(3);
+        string msg = $"SteamTools 版本偏低（当前 {have}，推荐 {Store.SteamToolsMinVersion.ToString(3)} 及以上）。\n" +
+                     "建议用内置安装包升级到最新版再部署，避免旧版兼容问题。";
+        Log("⚠ " + msg.Replace("\n", " "), LogKind.Warn);
+        if (!interactive) return;
+
+        var setup = Store.BundledSteamToolsSetup();
+        var r = MessageBox.Show(this,
+            msg + (setup == null
+                ? "\n\n程序目录下没有内置安装包，请到 SteamTools 官网下载安装。"
+                : $"\n\n是否现在运行内置安装包升级？\n{setup}"),
+            "SteamTools 需要升级",
+            setup == null ? MessageBoxButtons.OK : MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+        if (setup != null && r == DialogResult.Yes)
+        {
+            RunSteamToolsInstaller();
+            Log("升级完成后点【刷新】重新检测版本。", LogKind.Info);
+        }
     }
 
     private void TryInstallSteamTools()
@@ -1494,7 +1712,8 @@ public class MainForm : Form
 
     /// <summary>
     /// 后台加载「已拥有 ∪ 家庭共享」集合：有本机凭据才静默续登 Steam（不打扰登录），
-    /// 授权列表 ∪ 本机已安装清单（家庭共享的游戏装了才有），完成后状态列标「已拥有」。
+    /// 授权列表 ∪ 本机已安装清单（家庭共享的游戏装了才有），完成后状态列标「已拥有」；
+    /// 同时区分「本人购买/入库」（筛选与详情里的正版判断）。
     /// </summary>
     private async Task LoadOwnedAsync()
     {
@@ -1502,19 +1721,27 @@ public class MainForm : Form
         {
             if (SteamAuthStore.Load() == null) return;
             await SteamExtractor.Default.EnsureLoggedOnAsync(CancellationToken.None, null);
-            var owned = await SteamExtractor.Default.GetOwnedAppsAsync(CancellationToken.None, null);
+            var (owned, purchased) = await SteamExtractor.Default.GetLicenseAppsAsync(CancellationToken.None, null);
             var set = new HashSet<long>(owned.Select(i => (long)i));
+            var mine = new HashSet<long>(purchased.Select(i => (long)i));
             foreach (var id in Store.GetInstalledAppIds(store.SteamDirEff))
             {
-                // 曾被本工具部署过的（games.json 有部署痕迹）＝ SteamTools 破解下载的产物，appmanifest 不能当「已拥有」证据
+                // 曾被本工具部署过的（games.json 有部署痕迹）＝ SteamTools 破解下载的产物，appmanifest 不能当「已拥有」证据；
+                // 本机已安装不算「本人购买」—— 破解下载的也会装进库
                 bool unlockedBefore = store.Records.TryGetValue(id, out var r) && r.DeployedAt != null;
                 if (!unlockedBefore) set.Add(id);
             }
             ownedApps = set;
-            foreach (var e in entries) e.Owned = ownedApps.Contains(e.AppId);
-            Log($"✓ Steam 授权对比完成：已拥有/家庭共享 {set.Count} 个，状态列已标「已拥有」。", LogKind.Ok);
-            RebuildGrid();
-            UpdateDetails();
+            purchasedApps = mine;
+            foreach (var e in entries)
+            {
+                e.Owned = ownedApps.Contains(e.AppId);
+                e.Purchased = mine.Contains(e.AppId);
+            }
+            Log($"✓ Steam 授权对比完成：已拥有/家庭共享 {set.Count} 个（其中本人购买/入库 {mine.Count} 个），状态列已标「已拥有」。", LogKind.Ok);
+            // 续登/取列表的 await 可能落在线程池线程上 —— 碰控件必须回 UI 线程
+            if (IsHandleCreated && InvokeRequired) BeginInvoke((Action)(() => { repaintFilters(); RebuildGrid(); UpdateDetails(); }));
+            else { repaintFilters(); RebuildGrid(); UpdateDetails(); }
         }
         catch (Exception ex)
         {

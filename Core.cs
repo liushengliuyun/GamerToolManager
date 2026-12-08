@@ -172,7 +172,9 @@ public class GameEntry
     public string CustomName;
     public string FetchedName;
     public DateTime? RegTime;   // 注册（部署）时间
+    public DateTime? PullTime;  // 最新一次拉取/提取的时间（清单文件夹内文件的最晚写入时间）
     public bool Owned;          // 已拥有或家庭共享（授权列表 ∪ 本机已安装；曾破解部署过的已安装不算）
+    public bool? Purchased;     // 本人购买/免费入库的正版授权（不含家庭共享借入）；null = 授权数据未加载
 
     public bool Deployed => !string.IsNullOrEmpty(DeployedLuaPath);
     /// <summary>文件夹存在但没有生成解锁 Lua —— 无法注册（拉取失败或游戏不在清单仓库）。</summary>
@@ -560,6 +562,18 @@ public partial class Store
                         var mm = RxManifest.Match(name);
                         AddDepot(e, long.Parse(mm.Groups[1].Value));
                     }
+                    else if (!name.Equals("Key.vdf", StringComparison.OrdinalIgnoreCase) &&
+                             !name.Equals("config.vdf", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue; // 只认清单 / Lua / Key.vdf 的时间，目录里的杂物不算
+                    }
+                    // 拉取时间 = 目录内清单/Key/Lua 的最晚写入时间（重新拉取会覆盖文件，时间自然刷新）
+                    try
+                    {
+                        var wt = File.GetLastWriteTime(f);
+                        if (e.PullTime == null || wt > e.PullTime) e.PullTime = wt;
+                    }
+                    catch { }
                 }
             }
         }
@@ -1140,6 +1154,22 @@ public partial class Store
     }
 
     public static bool SteamToolsInstalled => SteamToolsExe != "";
+
+    /// <summary>已安装 SteamTools 的版本（读 exe 文件版本）；读不到返回 null。</summary>
+    public static Version SteamToolsVersion()
+    {
+        try
+        {
+            string p = SteamToolsExe;
+            if (p == "") return null;
+            var v = FileVersionInfo.GetVersionInfo(p).FileVersion;
+            return Version.TryParse(v, out var parsed) ? parsed : null;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>低于这个版本要用不了当前的 Steam 清单格式 —— 需要提醒升级。</summary>
+    public static readonly Version SteamToolsMinVersion = new(1, 9, 0);
 
     /// <summary>随安装包附带的 SteamTools 安装程序（{app}\bundled\st-setup-*.exe）。</summary>
     public static string BundledSteamToolsSetup()

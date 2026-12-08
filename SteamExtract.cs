@@ -101,8 +101,10 @@ internal sealed class SteamExtractor : IDisposable
 
     SteamAuthStore.AuthInfo savedAuth;
     volatile bool licensesReceived;
-    readonly List<uint> packageIds = new();
+    readonly List<SteamApps.LicenseListCallback.License> rawLicenses = new(); // 最近一次授权列表（算「已拥有 / 本人购买」）
+    int myAccountId;                                  // 登录账号的 AccountID（区分「本人购买」与「家庭共享借入」）
     HashSet<uint> ownedApps;
+    HashSet<uint> purchasedApps;
 
     public string Account { get; private set; }
     public bool IsLoggedOn { get; private set; }
@@ -132,6 +134,7 @@ internal sealed class SteamExtractor : IDisposable
                 IsLoggedOn = false;
                 licensesReceived = false;
                 ownedApps = null;
+                purchasedApps = null;
                 StateChanged?.Invoke();
             }
         });
@@ -140,8 +143,8 @@ internal sealed class SteamExtractor : IDisposable
         manager.Subscribe<SteamApps.LicenseListCallback>(cb =>
         {
             if (cb.LicenseList is not { Count: > 0 }) return;
-            packageIds.Clear();
-            packageIds.AddRange(cb.LicenseList.Select(l => l.PackageID));
+            rawLicenses.Clear();
+            rawLicenses.AddRange(cb.LicenseList);
             licensesReceived = true;
         });
         StartPump();
@@ -257,6 +260,7 @@ internal sealed class SteamExtractor : IDisposable
         {
             IsLoggedOn = true;
             Account = savedAuth.Account;
+            try { myAccountId = (int)steamClient.SteamID.AccountID; } catch { myAccountId = 0; }
             StateChanged?.Invoke();
             log?.Invoke($"✓ 已登录 Steam: {Account}", LogKind.Ok);
             return;
@@ -284,6 +288,7 @@ internal sealed class SteamExtractor : IDisposable
         IsLoggedOn = false;
         Account = null;
         ownedApps = null;
+        purchasedApps = null;
         licensesReceived = false;
         StateChanged?.Invoke();
         if (connected)
@@ -308,8 +313,33 @@ internal sealed class SteamExtractor : IDisposable
     // ---------- 已拥有游戏 ----------
     /// <summary>已拥有 AppID 集合（懒加载：LicenseListCallback → PICS 包信息 → appids 并集）。</summary>
     public async Task<HashSet<uint>> GetOwnedAppsAsync(CancellationToken ct, Action<string, LogKind> log = null)
+        => (await GetLicenseAppsAsync(ct, log).ConfigureAwait(false)).owned;
+
+    /// <summary>一条授权是否仍然有效（到期 / 撤销 / 退款 / 欺诈锁定的包不算已拥有）。</summary>
+    static bool IsLiveLicense(SteamApps.LicenseListCallback.License lic)
     {
-        if (ownedApps != null) return ownedApps;
+        const ELicenseFlags dead = ELicenseFlags.Expired | ELicenseFlags.CancelledByUser |
+                                   ELicenseFlags.CancelledByAdmin | ELicenseFlags.PendingRefund |
+                                   ELicenseFlags.CancelledByFriendlyFraudLock | ELicenseFlags.CancelledByPartner;
+        return (lic.LicenseFlags & dead) == 0;
+    }
+
+    /// <summary>一条授权是否属于本人（家庭共享借入的包是别人的授权，OwnerAccountID 指向出借方）。</summary>
+    bool IsOwnPurchase(SteamApps.LicenseListCallback.License lic)
+    {
+        if ((lic.LicenseFlags & ELicenseFlags.Borrowed) != 0) return false;
+        if (myAccountId != 0 && lic.OwnerAccountID != 0 && lic.OwnerAccountID != (uint)myAccountId) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// 已拥有 / 本人购买两套 AppID 集合（一次 PICS 请求同时得出）：
+    /// owned = 授权列表全部有效包（含家庭共享借入）；purchased = 其中属于本人账号的包（真正的正版入库）。
+    /// </summary>
+    public async Task<(HashSet<uint> owned, HashSet<uint> purchased)> GetLicenseAppsAsync(
+        CancellationToken ct, Action<string, LogKind> log = null)
+    {
+        if (ownedApps != null && purchasedApps != null) return (ownedApps, purchasedApps);
         await EnsureLoggedOnAsync(ct, log).ConfigureAwait(false);
 
         if (!licensesReceived)
@@ -320,26 +350,39 @@ internal sealed class SteamExtractor : IDisposable
                 c => c.LicenseList is { Count: > 0 }, 30, ct);
         }
 
-        log?.Invoke("正在获取已拥有游戏列表（PICS 包信息）…", LogKind.Tool);
-        var requests = packageIds.Select(id => new SteamApps.PICSRequest(id)).ToList();
+        var mine = rawLicenses.Where(l => IsLiveLicense(l) && IsOwnPurchase(l))
+                              .Select(l => l.PackageID).Distinct().ToList();
+        var all = rawLicenses.Where(IsLiveLicense).Select(l => l.PackageID).Distinct().ToList();
+
+        log?.Invoke($"正在获取已拥有游戏列表（PICS 包信息，{all.Count} 个授权包）…", LogKind.Tool);
         // SteamKit 批量重载要求两个列表均非 null（空列表合法 = 该类不请求）
-        var rs = await steamApps.PICSGetProductInfo(new List<SteamApps.PICSRequest>(), requests, false);
+        var reqs = all.Select(id => new SteamApps.PICSRequest(id)).ToList();
+        var rs = await steamApps.PICSGetProductInfo(new List<SteamApps.PICSRequest>(), reqs, false);
         if (rs.Failed) throw new InvalidOperationException("获取已拥有游戏列表失败（Steam 网络异常），请重试。");
 
-        var set = new HashSet<uint>();
+        // 包 → 应用反查（同一个应用可能被多个包收录，任一是本人包即算本人购买）
+        var allSet = new HashSet<uint>();
+        var mineSet = new HashSet<uint>();
+        var minePkgs = new HashSet<uint>(mine);
         foreach (var res in rs.Results)
         {
             if (res.Packages == null) continue;   // ResponsePending 回调不带数据
-            foreach (var pkg in res.Packages.Values)
+            foreach (var (pkgId, pkg) in res.Packages)
             {
                 if (pkg.KeyValues == null) continue;
+                bool isMine = minePkgs.Contains(pkgId);
                 foreach (var child in pkg.KeyValues["appids"].Children)
-                    if (uint.TryParse(child.Value, out var id)) set.Add(id);
+                {
+                    if (!uint.TryParse(child.Value, out var id)) continue;
+                    allSet.Add(id);
+                    if (isMine) mineSet.Add(id);
+                }
             }
         }
-        ownedApps = set;
-        log?.Invoke($"✓ 已拥有 {set.Count} 个游戏。", LogKind.Ok);
-        return set;
+        ownedApps = allSet;
+        purchasedApps = mineSet;
+        log?.Invoke($"✓ 已拥有 {allSet.Count} 个游戏（其中本人购买/入库 {mineSet.Count} 个）。", LogKind.Ok);
+        return (allSet, mineSet);
     }
 
     // ---------- 已拥有游戏（批量信息） ----------
